@@ -1,0 +1,18 @@
+services:
+  scoreboard:
+    build: .
+    container_name: badminton-scoreboard
+    ports:
+      - "8000:8000"
+    environment:
+      SCORE_DB_PATH: /data/badminton.db
+      # 生产环境请通过 .env / 密钥管理覆盖下面两个 Key
+      UMPIRE_API_KEY: umpire-key
+      ASSISTANT_API_KEY: assistant-key
+      SQLITE_BUSY_TIMEOUT_MS: "5000"
+    volumes:
+      - badminton-data:/data
+    restart: unless-stopped
+
+volumes:
+  badminton-data:
