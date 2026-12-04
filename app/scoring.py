@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 from collections.abc import Iterable
 
@@ -21,6 +22,10 @@ CAP_SCORE = 30
 MIN_LEAD = 2
 TEAMS = (1, 2)
 SIDES = ("left", "right")
+
+# 续算滑动窗口：报新球的热路径只重放末尾至多 TAIL_WINDOW 个已记球，
+# 更早的局面由持久化的续算快照（game_checkpoints）锚定。
+TAIL_WINDOW = 4
 
 
 class ScoringError(Exception):
@@ -152,6 +157,61 @@ def replay(
             break
         play_rally(state, winner, rally_no=seq)
     return state
+
+
+def replay_with_snapshot(
+    config: GameConfig,
+    rally_winners: Iterable[tuple[int, int]],
+    snapshot_seq: int,
+) -> tuple[GameState, GameState]:
+    """回放整局，并额外返回 ``snapshot_seq`` 球入账后的局面深拷贝。
+
+    ``snapshot_seq == 0`` 时快照为开局局面。用于旧局迁移/更正重建续算锚点：
+    一次回放同时拿到局末局面与滑动窗口锚点局面，避免二次重放。
+    """
+    state = initial_state(config)
+    snapshot: GameState | None = copy.deepcopy(state) if snapshot_seq == 0 else None
+    for seq, winner in rally_winners:
+        play_rally(state, winner, rally_no=seq)
+        if snapshot is None and state.rallies_played == snapshot_seq:
+            snapshot = copy.deepcopy(state)
+    if snapshot is None:
+        # snapshot_seq 超出实际球数时，锚点取最终局面（调用方不会这样用）
+        snapshot = copy.deepcopy(state)
+    return state, snapshot
+
+
+def state_to_dict(state: GameState) -> dict:
+    """把完整局面序列化为可 JSON 持久化的普通字典。"""
+    return {
+        "score": {str(team): int(score) for team, score in state.score.items()},
+        "positions": {
+            str(team): {side: player for side, player in positions.items()}
+            for team, positions in state.positions.items()
+        },
+        "serving_team": state.serving_team,
+        "ended": bool(state.ended),
+        "winner": state.winner,
+        "end_reason": state.end_reason,
+        "rallies_played": int(state.rallies_played),
+    }
+
+
+def state_from_dict(data: dict) -> GameState:
+    """从 ``state_to_dict`` 的字典还原局面。"""
+    return GameState(
+        score={int(team): int(score) for team, score in data["score"].items()},
+        positions={
+            int(team): {side: player for side, player in positions.items()}
+            for team, positions in data["positions"].items()
+        },
+        serving_team=int(data["serving_team"]),
+        ended=bool(data.get("ended", False)),
+        winner=data.get("winner"),
+        end_reason=data.get("end_reason"),
+        rallies_played=int(data.get("rallies_played", 0)),
+        first_extraneous=None,
+    )
 
 
 def next_server(state: GameState) -> dict[str, str] | None:

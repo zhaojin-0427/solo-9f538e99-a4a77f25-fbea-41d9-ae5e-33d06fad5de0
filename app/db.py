@@ -49,6 +49,17 @@ CREATE TABLE IF NOT EXISTS corrections (
     created_at      TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_corrections_game ON corrections(game_id);
+
+-- 续算数据（局面快照）：每个局一行，与最新入账的逐球数据在同一事务内更新。
+-- anchor_seq 是 state_json 所对应局面的已入账球数；热路径只从该锚点重放
+-- 末尾至多 TAIL_WINDOW(=4) 个球即可得到当前局面，重启后同样依赖本表。
+CREATE TABLE IF NOT EXISTS game_checkpoints (
+    game_id       INTEGER PRIMARY KEY REFERENCES games(id),
+    anchor_seq    INTEGER NOT NULL,               -- 快照局面所处的球序号（滑动锚点）
+    state_json    TEXT NOT NULL,                 -- 完整 GameState 的 JSON（比分/站位/发球权/局末）
+    created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
+);
 """
 
 
@@ -151,6 +162,30 @@ def list_rallies(conn: sqlite3.Connection, game_id: int) -> list[sqlite3.Row]:
     ).fetchall()
 
 
+def max_seq(conn: sqlite3.Connection, game_id: int) -> int:
+    """当前已入账最大 seq（无球时为 0）。只走 (game_id, seq) 索引聚合，不读球行。"""
+    row = conn.execute(
+        "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM rallies WHERE game_id = ?",
+        (game_id,),
+    ).fetchone()
+    return int(row["max_seq"])
+
+
+def list_tail_rallies(
+    conn: sqlite3.Connection, game_id: int, limit: int = 4
+) -> list[sqlite3.Row]:
+    """只读取末尾至多 ``limit`` 个已记球（按 seq 降序返回，调用方自行反转为升序）。
+
+    这是报新球热路径上唯一的逐球读取；``LIMIT`` 保证读取行数有硬上限，
+    与局长度/重启次数无关。
+    """
+    return conn.execute(
+        "SELECT id, seq, winner, created_at FROM rallies "
+        "WHERE game_id = ? ORDER BY seq DESC LIMIT ?",
+        (game_id, limit),
+    ).fetchall()
+
+
 def get_rally_by_seq(conn: sqlite3.Connection, game_id: int, seq: int) -> sqlite3.Row | None:
     return conn.execute(
         "SELECT * FROM rallies WHERE game_id = ? AND seq = ?",
@@ -178,4 +213,34 @@ def record_correction(
         VALUES (?, ?, ?, ?, ?, ?)
         """,
         (game_id, rally_seq, old_winner, new_winner, 1 if accepted else 0, reject_reason),
+    )
+
+
+# ---------- 续算快照（game_checkpoints） ----------
+
+
+def get_checkpoint(conn: sqlite3.Connection, game_id: int) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM game_checkpoints WHERE game_id = ?", (game_id,)
+    ).fetchone()
+
+
+def upsert_checkpoint(
+    conn: sqlite3.Connection, game_id: int, anchor_seq: int, state_json: str
+) -> None:
+    """写入/更新一局的续算快照。
+
+    必须与当次新球（或被接受的更正）在同一事务内调用：任一失败则整体回滚，
+    快照与逐球记录永远停留在同一个上次成功入账的局面。
+    """
+    conn.execute(
+        """
+        INSERT INTO game_checkpoints (game_id, anchor_seq, state_json, updated_at)
+        VALUES (?, ?, ?, datetime('now'))
+        ON CONFLICT (game_id) DO UPDATE SET
+            anchor_seq = excluded.anchor_seq,
+            state_json = excluded.state_json,
+            updated_at = datetime('now')
+        """,
+        (game_id, anchor_seq, state_json),
     )
